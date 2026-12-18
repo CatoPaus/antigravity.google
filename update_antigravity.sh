@@ -5,7 +5,7 @@
 #
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.10"
+SCRIPT_VERSION="2.3.11"
 
 # Resolve canonical script path to safely re-execute across shells, directories, and sudo
 SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
@@ -78,13 +78,25 @@ get_gpu_mode() {
   fi
 }
 
+# Resolve Antigravity 2.0 (Hub) executable binary (v2.42.0+ renamed 'antigravity' -> 'antigravity-app')
+resolve_hub_binary() {
+  if [ -f "$HUB_DIR/antigravity-app" ]; then
+    echo "$HUB_DIR/antigravity-app"
+    return 0
+  elif [ -f "$HUB_DIR/antigravity" ]; then
+    echo "$HUB_DIR/antigravity"
+    return 0
+  fi
+  return 1
+}
+
 write_hub_launcher_wrapper() {
-  # Explicitly remove pre-existing file or symlink to prevent writing through a symlink into $HUB_DIR/antigravity
+  # Explicitly remove pre-existing file or symlink to prevent writing through a symlink into $HUB_DIR
   rm -f /usr/local/bin/antigravity
   cat << LAUNCHER_HUB_EOF > /usr/local/bin/antigravity
 #!/usr/bin/env bash
 # Antigravity Launcher Wrapper
-# Dynamically resolves Wayland/X11 environment and GPU preference (~/.config/antigravity-updater/gpu-mode)
+# Dynamically resolves binary (antigravity-app / antigravity), Wayland/X11 environment, and GPU preference (~/.config/antigravity-updater/gpu-mode)
 EXTRA_FLAGS=()
 GPU_MODE_FILE="\$HOME/.config/antigravity-updater/gpu-mode"
 DISABLE_GPU=0
@@ -102,7 +114,17 @@ fi
 if [ -n "\${WAYLAND_DISPLAY:-}" ] || [ "\${XDG_SESSION_TYPE:-}" = "wayland" ]; then
   EXTRA_FLAGS+=($HUB_WAYLAND_FLAGS)
 fi
-exec "$HUB_DIR/antigravity" "\${EXTRA_FLAGS[@]}" "\$@"
+HUB_BIN=""
+if [ -x "$HUB_DIR/antigravity-app" ]; then
+  HUB_BIN="$HUB_DIR/antigravity-app"
+elif [ -x "$HUB_DIR/antigravity" ]; then
+  HUB_BIN="$HUB_DIR/antigravity"
+else
+  echo "Error: Antigravity executable not found in $HUB_DIR (checked antigravity-app and antigravity)." >&2
+  echo "Run 'update-antigravity --repair' to restore your installation." >&2
+  exit 1
+fi
+exec "\$HUB_BIN" "\${EXTRA_FLAGS[@]}" "\$@"
 LAUNCHER_HUB_EOF
   chmod 755 /usr/local/bin/antigravity
 }
@@ -338,22 +360,25 @@ run_verification() {
   else
     pass "Installation directory: $HUB_DIR exists"
 
-    if [ ! -f "$HUB_DIR/antigravity" ]; then
-      fail "Executable binary missing: $HUB_DIR/antigravity does not exist!"
-    elif [ ! -x "$HUB_DIR/antigravity" ]; then
-      fail "Executable binary not executable: $HUB_DIR/antigravity (needs chmod +x)"
-    elif ! head -c 4 "$HUB_DIR/antigravity" 2>/dev/null | grep -q 'ELF'; then
-      fail "Executable binary corrupted: $HUB_DIR/antigravity is a script/text file, not an ELF binary!"
+    local hub_bin=""
+    hub_bin="$(resolve_hub_binary || true)"
+
+    if [ -z "$hub_bin" ]; then
+      fail "Executable binary missing: neither $HUB_DIR/antigravity-app nor $HUB_DIR/antigravity exists!"
+    elif [ ! -x "$hub_bin" ]; then
+      fail "Executable binary not executable: $hub_bin (needs chmod +x)"
+    elif ! head -c 4 "$hub_bin" 2>/dev/null | grep -q 'ELF'; then
+      fail "Executable binary corrupted: $hub_bin is a script/text file, not an ELF binary!"
     else
       local bin_size
-      bin_size=$(du -h "$HUB_DIR/antigravity" 2>/dev/null | cut -f1)
-      pass "Executable binary: $HUB_DIR/antigravity (ELF 64-bit, size: $bin_size)"
+      bin_size=$(du -h "$hub_bin" 2>/dev/null | cut -f1)
+      pass "Executable binary: $hub_bin (ELF 64-bit, size: $bin_size)"
 
       if command -v ldd >/dev/null 2>&1; then
         local missing_ldd
-        missing_ldd=$(ldd "$HUB_DIR/antigravity" 2>&1 | grep "not found" || true)
+        missing_ldd=$(ldd "$hub_bin" 2>&1 | grep "not found" || true)
         if [ -n "$missing_ldd" ]; then
-          fail "Shared libraries missing for $HUB_DIR/antigravity:\n$missing_ldd"
+          fail "Shared libraries missing for $hub_bin:\n$missing_ldd"
         else
           pass "Shared library dependencies: all dynamic libraries resolved"
         fi
@@ -398,23 +423,37 @@ except Exception:
     if [ -L "/usr/local/bin/antigravity" ]; then
       local link_target
       link_target=$(readlink -f "/usr/local/bin/antigravity" 2>/dev/null || true)
-      if [ "$link_target" = "$HUB_DIR/antigravity" ]; then
-        fail "/usr/local/bin/antigravity is a symlink directly to $HUB_DIR/antigravity! (Must be wrapper script)"
+      if [ "$link_target" = "$HUB_DIR/antigravity" ] || [ "$link_target" = "$HUB_DIR/antigravity-app" ]; then
+        fail "/usr/local/bin/antigravity is a symlink directly to $link_target! (Must be wrapper script)"
       else
         pass "/usr/local/bin/antigravity symlink valid ($link_target)"
       fi
     elif [ -f "/usr/local/bin/antigravity" ]; then
-      if [ -x "/usr/local/bin/antigravity" ]; then
-        pass "System launcher: /usr/local/bin/antigravity (wrapper script, executable)"
-      else
+      if [ ! -x "/usr/local/bin/antigravity" ]; then
         fail "System launcher /usr/local/bin/antigravity exists but is not executable"
+      elif [ "$hub_bin" = "$HUB_DIR/antigravity-app" ] && ! grep -q 'antigravity-app' /usr/local/bin/antigravity 2>/dev/null; then
+        fail "System launcher /usr/local/bin/antigravity is outdated: lacks $HUB_DIR/antigravity-app support (run: update-antigravity --repair)"
+      else
+        pass "System launcher: /usr/local/bin/antigravity (wrapper script, executable)"
       fi
     else
       warn "System launcher /usr/local/bin/antigravity missing"
     fi
 
-    if [ -f "$USER_HOME/.local/bin/antigravity" ] && [ -x "$USER_HOME/.local/bin/antigravity" ]; then
-      pass "User launcher: $USER_HOME/.local/bin/antigravity (executable)"
+    if [ -L "$USER_HOME/.local/bin/antigravity" ]; then
+      local user_link_target
+      user_link_target=$(readlink -f "$USER_HOME/.local/bin/antigravity" 2>/dev/null || true)
+      if [ "$user_link_target" = "$HUB_DIR/antigravity" ] || [ "$user_link_target" = "$HUB_DIR/antigravity-app" ]; then
+        fail "User launcher $USER_HOME/.local/bin/antigravity is a symlink directly to $user_link_target! (Must be wrapper script; run: update-antigravity --repair)"
+      fi
+    elif [ -f "$USER_HOME/.local/bin/antigravity" ]; then
+      if [ ! -x "$USER_HOME/.local/bin/antigravity" ]; then
+        fail "User launcher $USER_HOME/.local/bin/antigravity exists but is not executable"
+      elif [ "$hub_bin" = "$HUB_DIR/antigravity-app" ] && ! grep -q 'antigravity-app' "$USER_HOME/.local/bin/antigravity" 2>/dev/null; then
+        fail "User launcher $USER_HOME/.local/bin/antigravity is outdated: lacks $HUB_DIR/antigravity-app support (run: update-antigravity --repair)"
+      else
+        pass "User launcher: $USER_HOME/.local/bin/antigravity (wrapper script, executable)"
+      fi
     fi
 
     if [ -f "/usr/share/applications/antigravity.desktop" ]; then
@@ -690,16 +729,26 @@ run_repair() {
     exec sudo bash "$SCRIPT_PATH" --no-git --repair "$@"
   fi
 
-  echo "==> [1/6] Fixing chrome-sandbox SUID permissions (mode 4755 root:root)..."
+  echo "==> [1/6] Fixing chrome-sandbox SUID and executable permissions..."
   if [ -f "$HUB_DIR/chrome-sandbox" ]; then
     chown root:root "$HUB_DIR/chrome-sandbox"
     chmod 4755 "$HUB_DIR/chrome-sandbox"
     echo "    ✓ Antigravity 2.0 sandbox repaired"
   fi
+  local repair_hub_bin=""
+  repair_hub_bin="$(resolve_hub_binary || true)"
+  if [ -n "$repair_hub_bin" ] && [ ! -x "$repair_hub_bin" ]; then
+    chmod +x "$repair_hub_bin"
+    echo "    ✓ Restored executable permission on $repair_hub_bin"
+  fi
   if [ -f "$IDE_DIR/chrome-sandbox" ]; then
     chown root:root "$IDE_DIR/chrome-sandbox"
     chmod 4755 "$IDE_DIR/chrome-sandbox"
     echo "    ✓ Antigravity IDE sandbox repaired"
+  fi
+  if [ -f "$IDE_DIR/antigravity-ide" ] && [ ! -x "$IDE_DIR/antigravity-ide" ]; then
+    chmod +x "$IDE_DIR/antigravity-ide"
+    echo "    ✓ Restored executable permission on $IDE_DIR/antigravity-ide"
   fi
 
   echo "==> [2/6] Repairing launcher scripts and resolving bad symlinks..."
@@ -840,7 +889,8 @@ DESKTOP_IDE_EOF
   local needs_hub_reinstall=false
   local needs_ide_reinstall=false
 
-  if [ -d "$HUB_DIR" ] && { [ ! -f "$HUB_DIR/antigravity" ] || ! head -c 4 "$HUB_DIR/antigravity" 2>/dev/null | grep -q 'ELF'; }; then
+  repair_hub_bin="$(resolve_hub_binary || true)"
+  if [ -d "$HUB_DIR" ] && { [ -z "$repair_hub_bin" ] || ! head -c 4 "$repair_hub_bin" 2>/dev/null | grep -q 'ELF'; }; then
     needs_hub_reinstall=true
   fi
   if [ -d "$IDE_DIR" ] && { [ ! -f "$IDE_DIR/antigravity-ide" ] || ! head -c 4 "$IDE_DIR/antigravity-ide" 2>/dev/null | grep -q 'ELF'; }; then
@@ -936,9 +986,15 @@ run_gpu_config() {
   local current_mode
   current_mode="$(get_gpu_mode)"
 
+  local hub_bin=""
+  hub_bin="$(resolve_hub_binary || true)"
+
   local launcher_dynamic=false
-  if [ -f "/usr/local/bin/antigravity" ] && grep -q 'gpu-mode' /usr/local/bin/antigravity 2>/dev/null \
-     && [ -f "/usr/share/applications/antigravity.desktop" ] && grep -q '^Exec=/usr/local/bin/antigravity' /usr/share/applications/antigravity.desktop 2>/dev/null; then
+  if [ ! -L "/usr/local/bin/antigravity" ] && [ -f "/usr/local/bin/antigravity" ] \
+     && grep -q 'gpu-mode' /usr/local/bin/antigravity 2>/dev/null \
+     && { [ "$hub_bin" != "$HUB_DIR/antigravity-app" ] || grep -q 'antigravity-app' /usr/local/bin/antigravity 2>/dev/null; } \
+     && [ -f "/usr/share/applications/antigravity.desktop" ] \
+     && grep -q '^Exec=/usr/local/bin/antigravity' /usr/share/applications/antigravity.desktop 2>/dev/null; then
     launcher_dynamic=true
   fi
 
@@ -956,7 +1012,7 @@ run_gpu_config() {
       if [ "$launcher_dynamic" = true ]; then
         echo -e "  Launcher sync: ${C_GREEN}✓ Active${C_RESET} (applies to CLI and desktop icon on X11 & Wayland)"
       elif [ -d "$HUB_DIR" ]; then
-        echo -e "  Launcher sync: ${C_YELLOW}⚠ Legacy launcher detected${C_RESET} — run ${C_BOLD}update-antigravity --repair${C_RESET} once to activate dynamic toggles"
+        echo -e "  Launcher sync: ${C_YELLOW}⚠ Outdated or legacy launcher detected${C_RESET} — run ${C_BOLD}update-antigravity --repair${C_RESET} to refresh launcher"
       fi
       echo ""
       echo "  Commands:"
@@ -1373,7 +1429,9 @@ check_disk_space() {
 # Helper: Warn if applications are actively running in memory
 check_running_processes() {
   local warned=false
-  if pgrep -x "antigravity" >/dev/null 2>&1 || pgrep -f "^/opt/Antigravity/antigravity" >/dev/null 2>&1; then
+  if pgrep -x "antigravity-app" >/dev/null 2>&1 \
+     || pgrep -x "antigravity" >/dev/null 2>&1 \
+     || pgrep -f "^${HUB_DIR}/antigravity(-app)?([[:space:]]|$)" >/dev/null 2>&1; then
     echo ""
     echo -e "${C_YELLOW}⚠️  Notice: Antigravity 2.0 is currently running.${C_RESET}"
     echo "    Please restart Antigravity 2.0 to load the newly updated version."
@@ -1546,7 +1604,8 @@ sys.exit(1)
   echo "    Latest:    $HUB_LATEST"
 
   HUB_CORRUPTED=false
-  if [ -d "$HUB_DIR" ] && { [ ! -f "$HUB_DIR/antigravity" ] || ! head -c 4 "$HUB_DIR/antigravity" 2>/dev/null | grep -q 'ELF'; }; then
+  HUB_BIN="$(resolve_hub_binary || true)"
+  if [ -d "$HUB_DIR" ] && { [ -z "$HUB_BIN" ] || ! head -c 4 "$HUB_BIN" 2>/dev/null | grep -q 'ELF'; }; then
     HUB_CORRUPTED=true
   fi
 
@@ -1843,7 +1902,27 @@ if [ "$NEEDS_UPDATE_HUB" = true ]; then
 
   echo "==> Setting permissions..."
   chown -R root:root "$HUB_DIR"
-  chmod 4755 "$HUB_DIR/chrome-sandbox"
+  if [ -f "$HUB_DIR/chrome-sandbox" ]; then
+    chmod 4755 "$HUB_DIR/chrome-sandbox"
+  fi
+
+  INSTALLED_HUB_BIN="$(resolve_hub_binary || true)"
+  if [ -z "$INSTALLED_HUB_BIN" ]; then
+    echo -e "${C_RED}Error: Extracted Antigravity 2.0 archive is missing expected binary (antigravity-app / antigravity) in $HUB_DIR.${C_RESET}"
+    if [ -d "$HUB_BACKUP_DIR" ]; then
+      echo "==> Restoring previous installation from backup..."
+      rm -rf "$HUB_DIR"
+      mv "$HUB_BACKUP_DIR" "$HUB_DIR"
+      echo "    ✓ Rollback completed."
+    fi
+    exit 1
+  fi
+  chmod +x "$INSTALLED_HUB_BIN"
+  if ! head -c 4 "$INSTALLED_HUB_BIN" 2>/dev/null | grep -q 'ELF'; then
+    echo -e "${C_YELLOW}⚠ Warning: $INSTALLED_HUB_BIN does not appear to be an ELF binary.${C_RESET}"
+  else
+    echo "    ✓ Verified executable binary: $INSTALLED_HUB_BIN"
+  fi
 
   # Extract 512x512 high-res icon from app.asar
   python3 -c "
