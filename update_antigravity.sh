@@ -5,7 +5,7 @@
 #
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.11"
+SCRIPT_VERSION="2.3.12"
 
 # Resolve canonical script path to safely re-execute across shells, directories, and sudo
 SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
@@ -129,7 +129,51 @@ LAUNCHER_HUB_EOF
   chmod 755 /usr/local/bin/antigravity
 }
 
+# Resolve expected StartupWMClass / Wayland app_id for Antigravity 2.0 (Hub)
+# Reads package.json "desktopName" from app.asar (stripping trailing .desktop),
+# falling back to 'antigravity-app' if that binary exists, else legacy 'Antigravity'.
+resolve_hub_wm_class() {
+  local wm_class=""
+  if [ -f "$HUB_DIR/resources/app.asar" ] && command -v python3 >/dev/null 2>&1; then
+    wm_class=$(python3 -c "
+import struct, json
+try:
+    with open('$HUB_DIR/resources/app.asar', 'rb') as f:
+        magic, header_size, inner_size, json_len = struct.unpack('<4I', f.read(16))
+        base_offset = 8 + header_size
+        header = json.loads(f.read(json_len).decode('utf-8'))
+        pkg_entry = header.get('files', {}).get('package.json', {})
+        offset = int(pkg_entry.get('offset', 0))
+        size = int(pkg_entry.get('size', 0))
+        f.seek(base_offset + offset)
+        pkg = json.loads(f.read(size).decode('utf-8'))
+        desktop_name = pkg.get('desktopName', '').strip()
+        if desktop_name.endswith('.desktop'):
+            desktop_name = desktop_name[:-8]
+        if desktop_name:
+            print(desktop_name)
+except Exception:
+    pass
+" 2>/dev/null || true)
+  fi
+
+  if [ -n "$wm_class" ]; then
+    echo "$wm_class"
+    return 0
+  fi
+
+  local hub_bin=""
+  hub_bin="$(resolve_hub_binary || true)"
+  if [ "$hub_bin" = "$HUB_DIR/antigravity-app" ]; then
+    echo "antigravity-app"
+  else
+    echo "Antigravity"
+  fi
+}
+
 write_hub_desktop_entry() {
+  local hub_wm_class
+  hub_wm_class="$(resolve_hub_wm_class)"
   cat << DESKTOP_HUB_EOF > /usr/share/applications/antigravity.desktop
 [Desktop Entry]
 Name=Antigravity
@@ -139,7 +183,7 @@ Icon=antigravity
 Terminal=false
 Type=Application
 Categories=Development;IDE;
-StartupWMClass=Antigravity
+StartupWMClass=$hub_wm_class
 MimeType=x-scheme-handler/antigravity;
 Keywords=antigravity;ai;agent;gemini;code;ide;
 DESKTOP_HUB_EOF
@@ -456,16 +500,37 @@ except Exception:
       fi
     fi
 
+    local expected_wm_class
+    expected_wm_class="$(resolve_hub_wm_class)"
+
     if [ -f "/usr/share/applications/antigravity.desktop" ]; then
       local exec_target
-      exec_target=$(grep -oP '^Exec=\K[^ ]+' "/usr/share/applications/antigravity.desktop" | head -n 1)
+      exec_target=$(grep -oP '^Exec=\K[^ ]+' "/usr/share/applications/antigravity.desktop" | head -n 1 || true)
       if [ -f "$exec_target" ]; then
         pass "System desktop file: /usr/share/applications/antigravity.desktop (Exec=$exec_target)"
       else
         fail "Desktop file points to non-existent executable: Exec=$exec_target"
       fi
+
+      local sys_wm_class
+      sys_wm_class=$(grep -oP '^StartupWMClass=\K.*' "/usr/share/applications/antigravity.desktop" | head -n 1 || true)
+      if [ "$sys_wm_class" = "$expected_wm_class" ]; then
+        pass "System desktop StartupWMClass: $sys_wm_class (matches app_id)"
+      else
+        fail "System desktop StartupWMClass mismatch: found '${sys_wm_class:-missing}', expected '$expected_wm_class' (causes generic gear icon; run: update-antigravity --repair)"
+      fi
     else
       warn "System desktop file /usr/share/applications/antigravity.desktop missing"
+    fi
+
+    if [ -f "$USER_HOME/.local/share/applications/antigravity.desktop" ]; then
+      local user_wm_class
+      user_wm_class=$(grep -oP '^StartupWMClass=\K.*' "$USER_HOME/.local/share/applications/antigravity.desktop" | head -n 1 || true)
+      if [ "$user_wm_class" = "$expected_wm_class" ]; then
+        pass "User desktop StartupWMClass: $user_wm_class ($USER_HOME/.local/share/applications/antigravity.desktop)"
+      else
+        fail "User desktop StartupWMClass mismatch: found '${user_wm_class:-missing}', expected '$expected_wm_class' in $USER_HOME/.local/share/applications/antigravity.desktop (causes generic gear icon; run: update-antigravity --repair)"
+      fi
     fi
 
     if [ -f "/usr/share/pixmaps/antigravity.png" ] && file "/usr/share/pixmaps/antigravity.png" | grep -q 'PNG'; then
